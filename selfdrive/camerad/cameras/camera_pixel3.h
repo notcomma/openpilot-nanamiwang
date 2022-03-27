@@ -1,13 +1,39 @@
 #pragma once
 
 #include <cstdint>
-
-#include <media/cam_req_mgr.h>
+#include <map>
+#include <media_pixel3/cam_req_mgr.h>
+#include <media_pixel3/cam_sync.h>
 
 #include "selfdrive/camerad/cameras/camera_common.h"
 #include "selfdrive/common/util.h"
 
 #define FRAME_BUF_COUNT 4
+
+struct CameraRequestInfo {
+public:
+  CameraRequestInfo(): req_result_ready(false) {
+    sync_status = CAM_SYNC_STATE_INVALID;
+  }
+  void set_sync_status(int status) { sync_status = status;}
+  void set_req_result(uint64_t ts, int frm_id, int32_t s_hdl, int l_hdl) {
+    timestamp = ts;
+    frame_id = frm_id;
+    session_hdl = s_hdl;
+    link_hdl = l_hdl;
+    req_result_ready = true;
+  }
+  bool finished() {
+    return (sync_status != CAM_SYNC_STATE_INVALID && sync_status != CAM_SYNC_STATE_ACTIVE) && req_result_ready;
+  }
+  int32_t sync_obj;
+  int32_t sync_status;
+  int32_t session_hdl;
+  int32_t link_hdl;
+  int frame_id;
+  uint64_t timestamp;
+  bool req_result_ready;
+};
 
 class CameraState {
 public:
@@ -35,7 +61,9 @@ public:
   void config_isp(int io_mem_handle, int fence, int request_id, int buf0_mem_handle, int buf0_offset);
   void enqueue_req_multi(int start, int n, bool dp);
   void enqueue_buffer(int i, bool dp);
-  void handle_camera_event(void *evdat);
+  void handle_camera_event(struct cam_req_mgr_message *event_data);
+  bool handle_camera_sync_event(struct cam_sync_ev_header *event_data);
+  void handle_req_finished(int req_id);
   void set_camera_exposure(float grey_frac);
 
   void sensors_start();
@@ -56,8 +84,10 @@ public:
 
   int buf0_handle;
   int buf_handle[FRAME_BUF_COUNT];
-  int sync_objs[FRAME_BUF_COUNT];
+  std::map<int, CameraRequestInfo> req_info_map;
+  std::map<int, int> sync_obj_to_req_id;
   int request_ids[FRAME_BUF_COUNT];
+  int sync_objs[FRAME_BUF_COUNT];
   int request_id_last;
   int frame_id_last;
   int idx_offset;

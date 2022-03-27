@@ -1,4 +1,4 @@
-#include "selfdrive/camerad/cameras/camera_qcom2.h"
+#include "selfdrive/camerad/cameras/camera_pixel3.h"
 
 #include <fcntl.h>
 #include <poll.h>
@@ -238,14 +238,12 @@ void CameraState::sensors_init() {
 
   switch (camera_num) {
     case 0:
-      // port 0
       i2c_info->slave_addr = 0x34;
       probe->camera_id = 0;
       probe->reg_addr = 0x0;
       probe->expected_data = 0x0;
       break;
     case 1:
-      // port 1
       i2c_info->slave_addr = 0x20;
       probe->camera_id = 1;
       probe->reg_addr = 0x16;
@@ -510,13 +508,6 @@ void CameraState::enqueue_buffer(int i, bool dp) {
 
   if (buf_handle[i]) {
     release(multi_cam_state->video0_fd, buf_handle[i]);
-    // wait
-    struct cam_sync_wait sync_wait = {0};
-    sync_wait.sync_obj = sync_objs[i];
-    sync_wait.timeout_ms = 50; // max dt tolerance, typical should be 23
-    ret = do_cam_control(multi_cam_state->video1_fd, CAM_SYNC_WAIT, &sync_wait, sizeof(sync_wait));
-    // LOGD("fence wait: %d %d", ret, sync_wait.sync_obj);
-
     buf.camera_bufs_metadata[i].timestamp_eof = (uint64_t)nanos_since_boot(); // set true eof
     if (dp) buf.queue(i);
 
@@ -542,6 +533,7 @@ void CameraState::enqueue_buffer(int i, bool dp) {
   ret = do_cam_control(multi_cam_state->video1_fd, CAM_SYNC_CREATE, &sync_create, sizeof(sync_create));
   // LOGD("fence req: %d %d", ret, sync_create.sync_obj);
   sync_objs[i] = sync_create.sync_obj;
+  //sync_objs_status[i] = CAM_SYNC_STATE_ACTIVE;
 
   // configure ISP to put the image in place
   struct cam_mem_mgr_map_cmd mem_mgr_map_cmd = {0};
@@ -557,6 +549,8 @@ void CameraState::enqueue_buffer(int i, bool dp) {
   sensors_poke(request_id);
   // LOGD("Poked sensor");
 
+  req_info_map.insert({request_id, CameraRequestInfo()});
+  sync_obj_to_req_id.insert({sync_objs[i], request_id});
   // push the buffer
   config_isp(buf_handle[i], sync_objs[i], request_id, buf0_handle, 65632*(i+1));
 }
@@ -748,6 +742,9 @@ void CameraState::camera_open() {
   ret = device_control(sensor_fd, CAM_START_DEV, session_handle, sensor_dev_handle);
   LOGD("start sensor: %d", ret);
 
+  for(int i = 0; i < FRAME_BUF_COUNT;i++) {
+    //sync_objs_status[i] = CAM_SYNC_STATE_SIGNALED_SUCCESS;
+  }
   enqueue_req_multi(1, FRAME_BUF_COUNT, 0);
 }
 
@@ -807,6 +804,11 @@ void cameras_open(MultiCameraState *s) {
   sub.id = 2; // should use boot time for sof
   ret = HANDLE_EINTR(ioctl(s->video0_fd, VIDIOC_SUBSCRIBE_EVENT, &sub));
   printf("req mgr subscribe: %d\n", ret);
+
+  sub.type = CAM_SYNC_V4L_EVENT;
+  sub.id = CAM_SYNC_V4L_EVENT_ID_CB_TRIG;
+  ret = HANDLE_EINTR(ioctl(s->video1_fd, VIDIOC_SUBSCRIBE_EVENT, &sub));
+  printf("cam sync subscribe: %d\n", ret);
 
   s->driver_cam.camera_open();
   printf("driver camera opened \n");
@@ -873,12 +875,37 @@ void cameras_close(MultiCameraState *s) {
   delete s->pm;
 }
 
-void CameraState::handle_camera_event(void *evdat) {
-  struct cam_req_mgr_message *event_data = (struct cam_req_mgr_message *)evdat;
+void CameraState::handle_camera_event(struct cam_req_mgr_message *event_data) {
+  int req_id = event_data->u.frame_msg.request_id;
+  if(req_info_map.find(req_id) != req_info_map.end()) {
+    req_info_map[req_id].set_req_result(event_data->u.frame_msg.timestamp, event_data->u.frame_msg.frame_id, event_data->session_hdl, event_data->u.frame_msg.link_hdl);
+  } else {
+    LOGE("req_id %d not found in map", req_id);
+  }
+  if(req_info_map[req_id].finished())
+    handle_req_finished(req_id);
+}
 
-  uint64_t timestamp = event_data->u.frame_msg.timestamp;
-  int main_id = event_data->u.frame_msg.frame_id;
-  int real_id = event_data->u.frame_msg.request_id;
+// Return true if sync_obj found in map, return false otherwise
+bool CameraState::handle_camera_sync_event(struct cam_sync_ev_header *event_data) {
+  if(sync_obj_to_req_id.find(event_data->sync_obj) != sync_obj_to_req_id.end()) {
+    int req_id = sync_obj_to_req_id[event_data->sync_obj];
+    req_info_map[req_id].set_sync_status(event_data->status);
+    sync_obj_to_req_id.erase(event_data->sync_obj);
+    if(req_info_map[req_id].finished())
+      handle_req_finished(req_id);
+    return true;
+  }
+  return false;
+}
+
+void CameraState::handle_req_finished(int req_id) {
+  uint64_t timestamp = req_info_map[req_id].timestamp;
+  int main_id = req_info_map[req_id].frame_id;
+  int real_id = req_id;
+  int32_t session_hdl = req_info_map[req_id].session_hdl;
+  int32_t link_hdl = req_info_map[req_id].link_hdl;
+  req_info_map.erase(req_id);
 
   if (real_id != 0) { // next ready
     if (real_id == 1) {idx_offset = main_id;}
@@ -887,7 +914,7 @@ void CameraState::handle_camera_event(void *evdat) {
     // check for skipped frames
     if (main_id > frame_id_last + 1 && !skipped) {
       // realign
-      clear_req_queue(multi_cam_state->video0_fd, event_data->session_hdl, event_data->u.frame_msg.link_hdl);
+      clear_req_queue(multi_cam_state->video0_fd, session_hdl, link_hdl);
       enqueue_req_multi(real_id + 1, FRAME_BUF_COUNT - 1, 0);
       skipped = true;
     } else if (main_id == frame_id_last + 1) {
@@ -919,7 +946,7 @@ void CameraState::handle_camera_event(void *evdat) {
   } else { // not ready
     // reset after half second of no response
     if (main_id > frame_id_last + 10) {
-      clear_req_queue(multi_cam_state->video0_fd, event_data->session_hdl, event_data->u.frame_msg.link_hdl);
+      clear_req_queue(multi_cam_state->video0_fd, session_hdl, link_hdl);
       enqueue_req_multi(request_id_last + 1, FRAME_BUF_COUNT, 0);
       frame_id_last = main_id;
       skipped = true;
@@ -1074,10 +1101,12 @@ void cameras_run(MultiCameraState *s) {
   // poll events
   LOG("-- Dequeueing Video events");
   while (!do_exit) {
-    struct pollfd fds[1] = {{0}};
+    struct pollfd fds[2] = {{0}, {0}};
 
     fds[0].fd = s->video0_fd;
     fds[0].events = POLLPRI;
+    fds[1].fd = s->video1_fd;
+    fds[1].events = POLLPRI;
 
     int ret = poll(fds, std::size(fds), 1000);
     if (ret < 0) {
@@ -1086,34 +1115,47 @@ void cameras_run(MultiCameraState *s) {
       break;
     }
 
-    if (!fds[0].revents) continue;
-
-    struct v4l2_event ev = {0};
-    ret = HANDLE_EINTR(ioctl(fds[0].fd, VIDIOC_DQEVENT, &ev));
-    if (ret == 0) {
-      if (ev.type == V4L_EVENT_CAM_REQ_MGR_EVENT) {
-        struct cam_req_mgr_message *event_data = (struct cam_req_mgr_message *)ev.u.data;
-        // LOGD("v4l2 event: sess_hdl 0x%X, link_hdl 0x%X, frame_id %d, req_id %lld, timestamp 0x%llx, sof_status %d\n", event_data->session_hdl, event_data->u.frame_msg.link_hdl, event_data->u.frame_msg.frame_id, event_data->u.frame_msg.request_id, event_data->u.frame_msg.timestamp, event_data->u.frame_msg.sof_status);
-        if (env_debug_frames) {
-          printf("sess_hdl 0x%X, link_hdl 0x%X, frame_id %lu, req_id %lu, timestamp 0x%lx, sof_status %d\n", event_data->session_hdl, event_data->u.frame_msg.link_hdl, event_data->u.frame_msg.frame_id, event_data->u.frame_msg.request_id, event_data->u.frame_msg.timestamp, event_data->u.frame_msg.sof_status);
+    if (fds[0].revents) {
+      struct v4l2_event ev = {0};
+      ret = HANDLE_EINTR(ioctl(fds[0].fd, VIDIOC_DQEVENT, &ev));
+      if (ret == 0) {
+        if (ev.type == V4L_EVENT_CAM_REQ_MGR_EVENT) {
+          struct cam_req_mgr_message *event_data = (struct cam_req_mgr_message *)ev.u.data;
+          // LOGD("v4l2 event: sess_hdl 0x%X, link_hdl 0x%X, frame_id %d, req_id %lld, timestamp 0x%llx, sof_status %d\n", event_data->session_hdl, event_data->u.frame_msg.link_hdl, event_data->u.frame_msg.frame_id, event_data->u.frame_msg.request_id, event_data->u.frame_msg.timestamp, event_data->u.frame_msg.sof_status);
+          if (env_debug_frames) {
+            printf("sess_hdl 0x%X, link_hdl 0x%X, frame_id %lu, req_id %lu, timestamp 0x%lx, sof_status %d\n", event_data->session_hdl, event_data->u.frame_msg.link_hdl, event_data->u.frame_msg.frame_id, event_data->u.frame_msg.request_id, event_data->u.frame_msg.timestamp, event_data->u.frame_msg.sof_status);
+          }
+          if (event_data->session_hdl == s->road_cam.session_handle) {
+            s->road_cam.handle_camera_event(event_data);
+          } else if (event_data->session_hdl == s->wide_road_cam.session_handle) {
+            s->wide_road_cam.handle_camera_event(event_data);
+          } else if (event_data->session_hdl == s->driver_cam.session_handle) {
+            s->driver_cam.handle_camera_event(event_data);
+          } else {
+            printf("Unknown vidioc event source\n");
+            assert(false);
+          }
         }
-
-        if (event_data->session_hdl == s->road_cam.session_handle) {
-          s->road_cam.handle_camera_event(event_data);
-        } else if (event_data->session_hdl == s->wide_road_cam.session_handle) {
-          s->wide_road_cam.handle_camera_event(event_data);
-        } else if (event_data->session_hdl == s->driver_cam.session_handle) {
-          s->driver_cam.handle_camera_event(event_data);
-        } else {
-          printf("Unknown vidioc event source\n");
-          assert(false);
-        }
+      } else {
+        LOGE("VIDIOC_DQEVENT failed, errno=%d", errno);
       }
-    } else {
-      LOGE("VIDIOC_DQEVENT failed, errno=%d", errno);
+    }
+
+    if (fds[1].revents) {
+      struct v4l2_event ev = {0};
+      ret = HANDLE_EINTR(ioctl(fds[1].fd, VIDIOC_DQEVENT, &ev));
+      if (ret == 0) {
+        if (ev.type == CAM_SYNC_V4L_EVENT) {
+          struct cam_sync_ev_header *event_data = CAM_SYNC_GET_HEADER_PTR(ev);
+          if(!s->road_cam.handle_camera_sync_event(event_data))
+            if(!s->wide_road_cam.handle_camera_sync_event(event_data))
+              s->driver_cam.handle_camera_sync_event(event_data);
+        }
+      } else {
+        LOGE("VIDIOC_DQEVENT for cam sync failed, errno=%d", errno);
+      }
     }
   }
-
   LOG(" ************** STOPPING **************");
 
   for (auto &t : threads) t.join();
