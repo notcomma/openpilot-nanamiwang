@@ -22,6 +22,8 @@
 #include "selfdrive/common/swaglog.h"
 #include "selfdrive/camerad/cameras/sensor_pixel3_i2c.h"
 
+#define DEBUG_CAM_SYNC_AND_REQ_MGR 1
+
 extern ExitHandler do_exit;
 
 const size_t FRAME_WIDTH = 4032;
@@ -549,6 +551,9 @@ void CameraState::enqueue_buffer(int i, bool dp) {
   sensors_poke(request_id);
   // LOGD("Poked sensor");
 
+#ifdef DEBUG_CAM_SYNC_AND_REQ_MGR
+  LOGE("Insert to map: req_id %d, sync_obj %d", request_id, sync_objs[i]);
+#endif
   req_info_map.insert({request_id, CameraRequestInfo()});
   sync_obj_to_req_id.insert({sync_objs[i], request_id});
   // push the buffer
@@ -742,24 +747,21 @@ void CameraState::camera_open() {
   ret = device_control(sensor_fd, CAM_START_DEV, session_handle, sensor_dev_handle);
   LOGD("start sensor: %d", ret);
 
-  for(int i = 0; i < FRAME_BUF_COUNT;i++) {
-    //sync_objs_status[i] = CAM_SYNC_STATE_SIGNALED_SUCCESS;
-  }
   enqueue_req_multi(1, FRAME_BUF_COUNT, 0);
 }
 
 void cameras_init(VisionIpcServer *v, MultiCameraState *s, cl_device_id device_id, cl_context ctx) {
-  s->driver_cam.camera_init(s, v, CAMERA_ID_IMX363, 0, 20, device_id, ctx, VISION_STREAM_RGB_DRIVER, VISION_STREAM_DRIVER);
+#if false
+  s->driver_cam.camera_init(s, v, CAMERA_ID_IMX363, 1, 20, device_id, ctx, VISION_STREAM_RGB_DRIVER, VISION_STREAM_DRIVER);
   printf("driver camera initted \n");
+#endif
   if (!env_only_driver) {
-    s->road_cam.camera_init(s, v, CAMERA_ID_IMX363, 1, 20, device_id, ctx, VISION_STREAM_RGB_ROAD, VISION_STREAM_ROAD); // swap left/right
+    s->road_cam.camera_init(s, v, CAMERA_ID_IMX363, 0, 20, device_id, ctx, VISION_STREAM_RGB_ROAD, VISION_STREAM_ROAD); // swap left/right
     printf("road camera initted \n");
-    s->wide_road_cam.camera_init(s, v, CAMERA_ID_IMX363, 2, 20, device_id, ctx, VISION_STREAM_RGB_WIDE_ROAD, VISION_STREAM_WIDE_ROAD);
-    printf("wide road camera initted \n");
   }
 
   s->sm = new SubMaster({"driverState"});
-  s->pm = new PubMaster({"roadCameraState", "driverCameraState", "wideRoadCameraState", "thumbnail"});
+  s->pm = new PubMaster({"roadCameraState", "driverCameraState", "thumbnail"});
 }
 
 void cameras_open(MultiCameraState *s) {
@@ -810,13 +812,14 @@ void cameras_open(MultiCameraState *s) {
   ret = HANDLE_EINTR(ioctl(s->video1_fd, VIDIOC_SUBSCRIBE_EVENT, &sub));
   printf("cam sync subscribe: %d\n", ret);
 
+// TODO
+#if false
   s->driver_cam.camera_open();
   printf("driver camera opened \n");
+#endif
   if (!env_only_driver) {
     s->road_cam.camera_open();
     printf("road camera opened \n");
-    s->wide_road_cam.camera_open();
-    printf("wide road camera opened \n");
   }
 }
 
@@ -865,10 +868,12 @@ void CameraState::camera_close() {
 }
 
 void cameras_close(MultiCameraState *s) {
+// TODO
+#if false
   s->driver_cam.camera_close();
+#endif
   if (!env_only_driver) {
     s->road_cam.camera_close();
-    s->wide_road_cam.camera_close();
   }
 
   delete s->sm;
@@ -881,6 +886,7 @@ void CameraState::handle_camera_event(struct cam_req_mgr_message *event_data) {
     req_info_map[req_id].set_req_result(event_data->u.frame_msg.timestamp, event_data->u.frame_msg.frame_id, event_data->session_hdl, event_data->u.frame_msg.link_hdl);
   } else {
     LOGE("req_id %d not found in map", req_id);
+    return;
   }
   if(req_info_map[req_id].finished())
     handle_req_finished(req_id);
@@ -891,6 +897,9 @@ bool CameraState::handle_camera_sync_event(struct cam_sync_ev_header *event_data
   if(sync_obj_to_req_id.find(event_data->sync_obj) != sync_obj_to_req_id.end()) {
     int req_id = sync_obj_to_req_id[event_data->sync_obj];
     req_info_map[req_id].set_sync_status(event_data->status);
+#ifdef DEBUG_CAM_SYNC_AND_REQ_MGR
+  LOGE("Erase sync_obj from map:  %d", event_data->sync_obj);
+#endif
     sync_obj_to_req_id.erase(event_data->sync_obj);
     if(req_info_map[req_id].finished())
       handle_req_finished(req_id);
@@ -905,6 +914,9 @@ void CameraState::handle_req_finished(int req_id) {
   int real_id = req_id;
   int32_t session_hdl = req_info_map[req_id].session_hdl;
   int32_t link_hdl = req_info_map[req_id].link_hdl;
+#ifdef DEBUG_CAM_SYNC_AND_REQ_MGR
+  LOGE("Erase req_id from req info map:  %d", req_id);
+#endif
   req_info_map.erase(req_id);
 
   if (real_id != 0) { // next ready
@@ -1066,17 +1078,18 @@ void process_road_camera(MultiCameraState *s, CameraState *c, int cnt) {
   const CameraBuf *b = &c->buf;
 
   MessageBuilder msg;
-  auto framed = c == &s->road_cam ? msg.initEvent().initRoadCameraState() : msg.initEvent().initWideRoadCameraState();
+  auto framed = msg.initEvent().initRoadCameraState();
   fill_frame_data(framed, b->cur_frame_data);
-  if ((c == &s->road_cam && env_send_road) || (c == &s->wide_road_cam && env_send_wide_road)) {
+  if (c == &s->road_cam && env_send_road) {
     framed.setImage(get_frame_image(b));
   }
   if (c == &s->road_cam) {
     framed.setTransform(b->yuv_transform.v);
   }
-  s->pm->send(c == &s->road_cam ? "roadCameraState" : "wideRoadCameraState", msg);
+  s->pm->send("roadCameraState", msg);
 
-  const auto [x, y, w, h] = (c == &s->wide_road_cam) ? std::tuple(96, 250, 1734, 524) : std::tuple(96, 160, 1734, 986);
+  // TODO
+  const auto [x, y, w, h] = std::tuple(96, 160, 1734, 986);
   const int skip = 2;
   camera_autoexposure(c, set_exposure_target(b, x, x + w, skip, y, y + h, skip));
 }
@@ -1087,15 +1100,15 @@ void cameras_run(MultiCameraState *s) {
   threads.push_back(start_process_thread(s, &s->driver_cam, common_process_driver_camera));
   if (!env_only_driver) {
     threads.push_back(start_process_thread(s, &s->road_cam, process_road_camera));
-    threads.push_back(start_process_thread(s, &s->wide_road_cam, process_road_camera));
   }
 
   // start devices
   LOG("-- Starting devices");
+#if false
   s->driver_cam.sensors_start();
+#endif
   if (!env_only_driver) {
     s->road_cam.sensors_start();
-    s->wide_road_cam.sensors_start();
   }
 
   // poll events
@@ -1107,8 +1120,7 @@ void cameras_run(MultiCameraState *s) {
     fds[0].events = POLLPRI;
     fds[1].fd = s->video1_fd;
     fds[1].events = POLLPRI;
-
-    int ret = poll(fds, std::size(fds), 1000);
+    int ret = poll(fds, 1, 1000); //std::size(fds), 1000);
     if (ret < 0) {
       if (errno == EINTR || errno == EAGAIN) continue;
       LOGE("poll failed (%d - %d)", ret, errno);
@@ -1127,8 +1139,6 @@ void cameras_run(MultiCameraState *s) {
           }
           if (event_data->session_hdl == s->road_cam.session_handle) {
             s->road_cam.handle_camera_event(event_data);
-          } else if (event_data->session_hdl == s->wide_road_cam.session_handle) {
-            s->wide_road_cam.handle_camera_event(event_data);
           } else if (event_data->session_hdl == s->driver_cam.session_handle) {
             s->driver_cam.handle_camera_event(event_data);
           } else {
@@ -1148,7 +1158,6 @@ void cameras_run(MultiCameraState *s) {
         if (ev.type == CAM_SYNC_V4L_EVENT) {
           struct cam_sync_ev_header *event_data = CAM_SYNC_GET_HEADER_PTR(ev);
           if(!s->road_cam.handle_camera_sync_event(event_data))
-            if(!s->wide_road_cam.handle_camera_sync_event(event_data))
               s->driver_cam.handle_camera_sync_event(event_data);
         }
       } else {
