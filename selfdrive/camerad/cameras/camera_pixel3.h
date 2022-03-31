@@ -24,8 +24,9 @@ public:
     req_result_ready = true;
   }
   bool finished() {
-    return (sync_status != CAM_SYNC_STATE_INVALID && sync_status != CAM_SYNC_STATE_ACTIVE) && req_result_ready;
+    return sync_status == CAM_SYNC_STATE_SIGNALED_SUCCESS && req_result_ready;
   }
+  bool sync_error() { return sync_status == CAM_SYNC_STATE_SIGNALED_ERROR;}
   int32_t sync_obj;
   int32_t sync_status;
   int32_t session_hdl;
@@ -64,6 +65,7 @@ public:
   void handle_camera_event(struct cam_req_mgr_message *event_data);
   bool handle_camera_sync_event(struct cam_sync_ev_header *event_data);
   void handle_req_finished(int req_id);
+  void reset_all_maps();
   void set_camera_exposure(float grey_frac);
 
   void sensors_start();

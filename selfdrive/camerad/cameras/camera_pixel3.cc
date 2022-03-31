@@ -504,20 +504,37 @@ void CameraState::config_isp(int io_mem_handle, int fence, int request_id, int b
   release_fd(multi_cam_state->video0_fd, cam_packet_handle);
 }
 
+static int do_cam_sync_private_ioctl(int fd, int op_code, void *handle, int size) {
+  struct cam_private_ioctl_arg ioctl_arg = {0};
+  ioctl_arg.id = op_code;
+  ioctl_arg.ioctl_ptr = (uint64_t)handle;
+  ioctl_arg.size = size;
+
+  int ret = HANDLE_EINTR(ioctl(fd, CAM_PRIVATE_IOCTL_CMD, &ioctl_arg));
+  if (ret == -1) {
+    printf("CAM SYNC CMD ERR - ID %d \n", op_code);
+    perror("wat");
+  }
+  return ret;
+}
+
 void CameraState::enqueue_buffer(int i, bool dp) {
   int ret;
   int request_id = request_ids[i];
-
   if (buf_handle[i]) {
     release(multi_cam_state->video0_fd, buf_handle[i]);
     buf.camera_bufs_metadata[i].timestamp_eof = (uint64_t)nanos_since_boot(); // set true eof
     if (dp) buf.queue(i);
 
+    struct cam_sync_userpayload_info pli = {0};
+    pli.sync_obj = sync_objs[i];
+    ret = do_cam_sync_private_ioctl(multi_cam_state->video1_fd, CAM_SYNC_DEREGISTER_PAYLOAD, &pli, sizeof(pli));
+
     // destroy old output fence
     struct cam_sync_info sync_destroy = {0};
     strcpy(sync_destroy.name, "NodeOutputPortFence");
     sync_destroy.sync_obj = sync_objs[i];
-    ret = do_cam_control(multi_cam_state->video1_fd, CAM_SYNC_DESTROY, &sync_destroy, sizeof(sync_destroy));
+    ret = do_cam_sync_private_ioctl(multi_cam_state->video1_fd, CAM_SYNC_DESTROY, &sync_destroy, sizeof(sync_destroy));
     // LOGD("fence destroy: %d %d", ret, sync_destroy.sync_obj);
   }
 
@@ -532,10 +549,14 @@ void CameraState::enqueue_buffer(int i, bool dp) {
   // create output fence
   struct cam_sync_info sync_create = {0};
   strcpy(sync_create.name, "NodeOutputPortFence");
-  ret = do_cam_control(multi_cam_state->video1_fd, CAM_SYNC_CREATE, &sync_create, sizeof(sync_create));
+  ret = do_cam_sync_private_ioctl(multi_cam_state->video1_fd, CAM_SYNC_CREATE, &sync_create, sizeof(sync_create));
   // LOGD("fence req: %d %d", ret, sync_create.sync_obj);
   sync_objs[i] = sync_create.sync_obj;
   //sync_objs_status[i] = CAM_SYNC_STATE_ACTIVE;
+
+  struct cam_sync_userpayload_info pli = {0};
+  pli.sync_obj = sync_objs[i];
+  ret = do_cam_sync_private_ioctl(multi_cam_state->video1_fd, CAM_SYNC_REGISTER_PAYLOAD, &pli, sizeof(pli));
 
   // configure ISP to put the image in place
   struct cam_mem_mgr_map_cmd mem_mgr_map_cmd = {0};
@@ -546,16 +567,15 @@ void CameraState::enqueue_buffer(int i, bool dp) {
   ret = do_cam_control(multi_cam_state->video0_fd, CAM_REQ_MGR_MAP_BUF, &mem_mgr_map_cmd, sizeof(mem_mgr_map_cmd));
   // LOGD("map buf req: (fd: %d) 0x%x %d", bufs[i].fd, mem_mgr_map_cmd.out.buf_handle, ret);
   buf_handle[i] = mem_mgr_map_cmd.out.buf_handle;
-
   // poke sensor
   sensors_poke(request_id);
   // LOGD("Poked sensor");
-
 #ifdef DEBUG_CAM_SYNC_AND_REQ_MGR
-  LOGE("Insert to map: req_id %d, sync_obj %d", request_id, sync_objs[i]);
+  LOGD("Insert to map: req_id %d, sync_obj %d", request_id, sync_objs[i]);
 #endif
   req_info_map.insert({request_id, CameraRequestInfo()});
   sync_obj_to_req_id.insert({sync_objs[i], request_id});
+
   // push the buffer
   config_isp(buf_handle[i], sync_objs[i], request_id, buf0_handle, 65632*(i+1));
 }
@@ -776,7 +796,7 @@ void cameras_open(MultiCameraState *s) {
 
   // video1 is cam_sync, the target of some ioctls
   //s->video1_fd = HANDLE_EINTR(open("/dev/v4l/by-path/platform-cam_sync-video-index0", O_RDWR | O_NONBLOCK));
-  s->video1_fd = HANDLE_EINTR(open("/dev/video2", O_RDWR | O_NONBLOCK));
+  s->video1_fd = HANDLE_EINTR(open("/dev/video2", O_RDWR));
   assert(s->video1_fd >= 0);
   LOGD("opened video1");
 
@@ -807,9 +827,10 @@ void cameras_open(MultiCameraState *s) {
   ret = HANDLE_EINTR(ioctl(s->video0_fd, VIDIOC_SUBSCRIBE_EVENT, &sub));
   printf("req mgr subscribe: %d\n", ret);
 
-  sub.type = CAM_SYNC_V4L_EVENT;
-  sub.id = CAM_SYNC_V4L_EVENT_ID_CB_TRIG;
-  ret = HANDLE_EINTR(ioctl(s->video1_fd, VIDIOC_SUBSCRIBE_EVENT, &sub));
+  static struct v4l2_event_subscription sub2 = {0};
+  sub2.type = CAM_SYNC_V4L_EVENT;
+  sub2.id = CAM_SYNC_V4L_EVENT_ID_CB_TRIG;
+  ret = HANDLE_EINTR(ioctl(s->video1_fd, VIDIOC_SUBSCRIBE_EVENT, &sub2));
   printf("cam sync subscribe: %d\n", ret);
 
 // TODO
@@ -880,53 +901,49 @@ void cameras_close(MultiCameraState *s) {
   delete s->pm;
 }
 
+void CameraState::reset_all_maps() {
+  for (const auto& [sync_obj, req_id] : sync_obj_to_req_id) {
+#ifdef DEBUG_CAM_SYNC_AND_REQ_MGR
+  LOGD("%s: erase sync_obj: %u", __FUNCTION__, sync_obj);
+#endif
+#if false
+   struct cam_sync_userpayload_info pli = {0};
+    pli.sync_obj = sync_obj;
+    int ret = do_cam_sync_private_ioctl(multi_cam_state->video1_fd, CAM_SYNC_DEREGISTER_PAYLOAD, &pli, sizeof(pli));
+
+    struct cam_sync_info sync_destroy = {0};
+    strcpy(sync_destroy.name, "NodeOutputPortFence");
+    sync_destroy.sync_obj = sync_obj;
+    ret = do_cam_sync_private_ioctl(multi_cam_state->video1_fd, CAM_SYNC_DESTROY, &sync_destroy, sizeof(sync_destroy));
+#endif
+    req_info_map.erase(req_id);
+  }
+  sync_obj_to_req_id.clear();
+}
+
 void CameraState::handle_camera_event(struct cam_req_mgr_message *event_data) {
-  int req_id = event_data->u.frame_msg.request_id;
-  if(req_info_map.find(req_id) != req_info_map.end()) {
-    req_info_map[req_id].set_req_result(event_data->u.frame_msg.timestamp, event_data->u.frame_msg.frame_id, event_data->session_hdl, event_data->u.frame_msg.link_hdl);
-  } else {
-    LOGE("req_id %d not found in map", req_id);
-    return;
-  }
-  if(req_info_map[req_id].finished())
-    handle_req_finished(req_id);
-}
-
-// Return true if sync_obj found in map, return false otherwise
-bool CameraState::handle_camera_sync_event(struct cam_sync_ev_header *event_data) {
-  if(sync_obj_to_req_id.find(event_data->sync_obj) != sync_obj_to_req_id.end()) {
-    int req_id = sync_obj_to_req_id[event_data->sync_obj];
-    req_info_map[req_id].set_sync_status(event_data->status);
 #ifdef DEBUG_CAM_SYNC_AND_REQ_MGR
-  LOGE("Erase sync_obj from map:  %d", event_data->sync_obj);
+  LOGD("%s: req_id: %u", __FUNCTION__, event_data->u.frame_msg.request_id);
 #endif
-    sync_obj_to_req_id.erase(event_data->sync_obj);
-    if(req_info_map[req_id].finished())
-      handle_req_finished(req_id);
-    return true;
-  }
-  return false;
-}
+  uint64_t timestamp = event_data->u.frame_msg.timestamp;
+  int main_id = event_data->u.frame_msg.frame_id;
+  int real_id = event_data->u.frame_msg.request_id;
+  if(real_id != 0) {
+    if(req_info_map.find(real_id) != req_info_map.end()) {
+      req_info_map[real_id].set_req_result(event_data->u.frame_msg.timestamp, event_data->u.frame_msg.frame_id, event_data->session_hdl, event_data->u.frame_msg.link_hdl);
+    } else {
+      LOGE("req_id %d not found in map", real_id);
+      return;
+    }
 
-void CameraState::handle_req_finished(int req_id) {
-  uint64_t timestamp = req_info_map[req_id].timestamp;
-  int main_id = req_info_map[req_id].frame_id;
-  int real_id = req_id;
-  int32_t session_hdl = req_info_map[req_id].session_hdl;
-  int32_t link_hdl = req_info_map[req_id].link_hdl;
-#ifdef DEBUG_CAM_SYNC_AND_REQ_MGR
-  LOGE("Erase req_id from req info map:  %d", req_id);
-#endif
-  req_info_map.erase(req_id);
-
-  if (real_id != 0) { // next ready
     if (real_id == 1) {idx_offset = main_id;}
     int buf_idx = (real_id - 1) % FRAME_BUF_COUNT;
-
-    // check for skipped frames
+   // check for skipped frames
     if (main_id > frame_id_last + 1 && !skipped) {
+      LOGE("Realign due to main_id %d > frame_id_last+1=%d", main_id, frame_id_last + 1);
       // realign
-      clear_req_queue(multi_cam_state->video0_fd, session_hdl, link_hdl);
+      clear_req_queue(multi_cam_state->video0_fd, event_data->session_hdl, event_data->u.frame_msg.link_hdl);
+      reset_all_maps();
       enqueue_req_multi(real_id + 1, FRAME_BUF_COUNT - 1, 0);
       skipped = true;
     } else if (main_id == frame_id_last + 1) {
@@ -935,13 +952,13 @@ void CameraState::handle_req_finished(int req_id) {
 
     // check for dropped requests
     if (real_id > request_id_last + 1) {
+      LOGE("Dropped request: req_id: %u > %u", real_id, request_id_last + 1);
       enqueue_req_multi(request_id_last + 1 + FRAME_BUF_COUNT, real_id - (request_id_last + 1), 0);
     }
 
     // metas
     frame_id_last = main_id;
     request_id_last = real_id;
-
     auto &meta_data = buf.camera_bufs_metadata[buf_idx];
     meta_data.frame_id = main_id - idx_offset;
     meta_data.timestamp_sof = timestamp;
@@ -953,17 +970,51 @@ void CameraState::handle_req_finished(int req_id) {
     meta_data.target_grey_fraction = target_grey_fraction;
     exp_lock.unlock();
 
-    // dispatch
-    enqueue_req_multi(real_id + FRAME_BUF_COUNT, 1, 1);
-  } else { // not ready
+    if(req_info_map[real_id].finished())
+      handle_req_finished(real_id);
+  } else {
     // reset after half second of no response
     if (main_id > frame_id_last + 10) {
-      clear_req_queue(multi_cam_state->video0_fd, session_hdl, link_hdl);
+      LOGE("Realign due to main_id %d > frame_id_last+10=%d", main_id, frame_id_last + 10);
+      clear_req_queue(multi_cam_state->video0_fd, event_data->session_hdl, event_data->u.frame_msg.link_hdl);
+      reset_all_maps();
       enqueue_req_multi(request_id_last + 1, FRAME_BUF_COUNT, 0);
       frame_id_last = main_id;
       skipped = true;
     }
   }
+}
+
+// Return true if sync_obj found in map, return false otherwise
+bool CameraState::handle_camera_sync_event(struct cam_sync_ev_header *event_data) {
+#ifdef DEBUG_CAM_SYNC_AND_REQ_MGR
+  LOGD("%s: sync_obj: %u, status: %u", __FUNCTION__, event_data->sync_obj ,event_data->status);
+#endif
+  if(sync_obj_to_req_id.find(event_data->sync_obj) != sync_obj_to_req_id.end()) {
+    int req_id = sync_obj_to_req_id[event_data->sync_obj];
+    req_info_map[req_id].set_sync_status(event_data->status);
+#ifdef DEBUG_CAM_SYNC_AND_REQ_MGR
+  LOGD("Erase sync_obj: %d", event_data->sync_obj);
+#endif
+    sync_obj_to_req_id.erase(event_data->sync_obj);
+    if(req_info_map[req_id].sync_error()) {
+      LOGE("sync error for req_id %u, sync_obj: %u", req_id, event_data->sync_obj);
+    }
+    if(req_info_map[req_id].finished())
+      handle_req_finished(req_id);
+    return true;
+  }
+  return false;
+}
+
+void CameraState::handle_req_finished(int req_id) {
+  int real_id = req_id;
+#ifdef DEBUG_CAM_SYNC_AND_REQ_MGR
+  LOGD("Erase req_id:  %d", req_id);
+#endif
+  req_info_map.erase(req_id);
+  // dispatch
+  enqueue_req_multi(real_id + FRAME_BUF_COUNT, 1, 1);
 }
 
 void CameraState::set_camera_exposure(float grey_frac) {
@@ -1101,7 +1152,6 @@ void cameras_run(MultiCameraState *s) {
   if (!env_only_driver) {
     threads.push_back(start_process_thread(s, &s->road_cam, process_road_camera));
   }
-
   // start devices
   LOG("-- Starting devices");
 #if false
@@ -1120,7 +1170,7 @@ void cameras_run(MultiCameraState *s) {
     fds[0].events = POLLPRI;
     fds[1].fd = s->video1_fd;
     fds[1].events = POLLPRI;
-    int ret = poll(fds, 1, 1000); //std::size(fds), 1000);
+    int ret = poll(fds, std::size(fds), 1000);
     if (ret < 0) {
       if (errno == EINTR || errno == EAGAIN) continue;
       LOGE("poll failed (%d - %d)", ret, errno);
